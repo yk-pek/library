@@ -4,7 +4,16 @@
 
 const { render, esc } = require('./text');
 
-const short = (address) => (address ? `${address.slice(0, 6)}…${address.slice(-4)}` : '');
+// Wallets show as 0x1234…abcd; people who logged in with AlterEgo as "member" and the
+// start of the ID AlterEgo gives this library.
+const short = (address) => (!address ? '' : address.startsWith('ae:') ? `member ${address.slice(3, 9)}` : `${address.slice(0, 6)}…${address.slice(-4)}`);
+let alteregoOn = false;
+// A sign-in prompt: Log in with AlterEgo when it's on, with the wallet as the other way.
+const signInPrompt = (label, back, primary = true) =>
+  alteregoOn
+    ? `<a class="btn${primary ? ' primary' : ''}" href="/auth/login?returnTo=${encodeURIComponent(back)}">${label}</a> <button type="button" class="linkish" data-action="signin" data-goto="${esc(back)}">or use a wallet</button>`
+    : `<button type="button" class="btn${primary ? ' primary' : ''}" data-action="signin">${label}</button>`;
+const setAlterEgo = (on) => { alteregoOn = Boolean(on); };
 const MONTHS = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
 const day = (date) => {
   const d = new Date(date);
@@ -75,14 +84,17 @@ function box(heading, inner, attrs = '') {
 const note = (text) => (text ? `<section class="box note" role="status">${esc(text)}</section>` : '');
 
 function signInBox(text, goto) {
+  const back = goto ? `?returnTo=${encodeURIComponent(goto)}` : '';
   return `<p>${esc(text)}</p>
-    <button type="button" class="btn primary" data-action="signin"${goto ? ` data-goto="${esc(goto)}"` : ''}>Sign in with your wallet</button>
+    ${alteregoOn ? `<p><a class="alterego-button" href="/auth/login${esc(back)}"><img src="/alterego.svg" alt="" width="22" height="22"> Log in with AlterEgo</a></p>
+    <p class="hint">Or sign in with a wallet instead:</p>` : ''}
+    <button type="button" class="btn${alteregoOn ? '' : ' primary'}" data-action="signin"${goto ? ` data-goto="${esc(goto)}"` : ''}>Sign in with your wallet</button>
     <div class="msg" data-msg aria-live="polite"></div>`;
 }
 
 function layout({ title, shelves, user, isLibrarian, visitors, networkLabel, currentShelf, body }) {
   const whoami = user
-    ? `<div class="who"><div class="wrap">Signed in as <a href="/by/${esc(user.address)}"><code>${esc(short(user.address))}</code></a>${isLibrarian ? `<span class="sep"><a href="/desk">Librarians' desk</a></span>` : ''}<span class="sep"><button type="button" class="linkish" data-action="signout">Sign out</button></span></div></div>`
+    ? `<div class="who"><div class="wrap">Signed in as <a href="/by/${esc(user.address)}"><code>${esc(short(user.address))}</code></a>${user.via === 'alterego' ? ' <span class="via">via AlterEgo</span>' : ''}${isLibrarian ? `<span class="sep"><a href="/desk">Librarians' desk</a></span>` : ''}<span class="sep"><button type="button" class="linkish" data-action="signout">Sign out</button></span></div></div>`
     : '';
   return `<!doctype html>
 <html lang="en">
@@ -117,7 +129,7 @@ ${whoami}
 </main>
 <footer class="footer">
   <div class="wrap">
-    <span>Open shelves: anyone with a wallet can add a reading. Share only what is free to share.${visitors === undefined ? '' : ` Reader no. ${esc(visitors)}.`}</span>
+    <span>Open shelves: anyone signed in can add a reading. Share only what is free to share.${visitors === undefined ? '' : ` Reader no. ${esc(visitors)}.`}</span>
     <span><a href="https://wyd.silos.alternet.sh">wyd</a><span class="sep"><a href="https://museum.silos.alternet.sh">Museum</a></span><span class="sep"><a href="https://silos.alternet.sh">SILOS</a></span></span>
   </div>
 </footer>
@@ -169,7 +181,7 @@ function home({ top, fresh, shelves, user }) {
     'New on the shelves',
     fresh.length
       ? `${entries(fresh)}<div class="pager"><span></span><span><a href="/all">All readings</a></span></div>`
-      : `<p class="lede">The shelves are empty. <a href="/contribute">Contribute the first reading</a>${user ? '' : ' (you will need a wallet)'}.</p>`
+      : `<p class="lede">The shelves are empty. <a href="/contribute">Contribute the first reading</a>${user ? '' : ' (you will need to sign in)'}.</p>`
   );
   const list = box(
     'The shelves',
@@ -268,7 +280,7 @@ function reading({ reading: r, comments, user, isLibrarian, recommended, canEdit
 
   let control = '';
   if (r.removed) control = '';
-  else if (!user) control = `<button type="button" class="btn primary" data-action="signin">Sign in to recommend</button>`;
+  else if (!user) control = `${signInPrompt('Sign in to recommend', `/reading/${r.slug}`)}<div class="msg" data-msg aria-live="polite"></div>`;
   else if (recommended) control = `<div>You recommend this.</div><form method="post" action="/reading/${esc(r.slug)}/recommend"><input type="hidden" name="undo" value="yes"><button class="btn" type="submit">Withdraw</button></form>`;
   else control = `<form method="post" action="/reading/${esc(r.slug)}/recommend"><button class="btn primary" type="submit">Recommend this reading</button></form>`;
 
@@ -277,7 +289,7 @@ function reading({ reading: r, comments, user, isLibrarian, recommended, canEdit
     <div class="slip" id="recommend">
       <div class="count">${recommendCount(r.recs)}</div>
       ${control}
-      <div class="hint">One wallet, one recommendation.</div>
+      <div class="hint">One person, one recommendation.</div>
       <div class="msg" data-msg aria-live="polite"></div>
     </div>
     ${canEdit && !r.removed
@@ -310,7 +322,7 @@ function reading({ reading: r, comments, user, isLibrarian, recommended, canEdit
           <textarea id="comment" name="body" maxlength="3000" required></textarea>
           <button class="btn" type="submit">Post comment</button>
         </form>`
-      : `<button type="button" class="btn" data-action="signin">Sign in to comment</button><div class="msg" data-msg aria-live="polite"></div>`;
+      : `${signInPrompt('Sign in to comment', `/reading/${r.slug}#comments`, false)}<div class="msg" data-msg aria-live="polite"></div>`;
   }
 
   const main = `<div class="reading-main">
@@ -375,11 +387,11 @@ function readingFields({ r = {}, shelves, maxChars, hasFile = false }) {
 
 function contribute({ user, shelves, maxChars }) {
   if (!user) {
-    return box('Contribute a reading', signInBox('Anyone with a wallet can add a reading to the library. Signing in only proves you own the address; it costs nothing and sends no transaction.'));
+    return box('Contribute a reading', signInBox('Anyone signed in can add a reading to the library. Signing in costs nothing and sends no transaction.'));
   }
   return box(
     'Contribute a reading',
-    `<p class="lede">Add a text you think the community should read. It goes on the shelf straight away, under your wallet address <code>${esc(short(user.address))}</code>. You can edit it or take it down later.</p>
+    `<p class="lede">Add a text you think the community should read. It goes on the shelf straight away, under <code>${esc(short(user.address))}</code>. You can edit it or take it down later.</p>
     <section class="importer" aria-labelledby="import-h">
       <h2 id="import-h">Start from a link or a PDF</h2>
       <p class="hint">The library pulls out the text and fills in the form below. Nothing is shelved until you have checked it and pressed the button at the bottom. The page or file itself is not kept, unless the PDF is a scan with no text to pull out: then the PDF is attached to the reading.</p>
@@ -477,8 +489,8 @@ function desk({ removed, shelves, librarians, totals, me, notice: n }) {
         .join('')}
     </table></div>
     <form class="form" method="post" action="/desk/librarians">
-      <label for="new-librarian">Add a librarian by wallet address</label>
-      <input id="new-librarian" name="address" maxlength="42" required placeholder="0x…">
+      <label for="new-librarian">Add a librarian by wallet address, or by the member ID on their contributions page (starts with ae:)</label>
+      <input id="new-librarian" name="address" maxlength="70" required placeholder="0x… or ae:…">
       <button class="btn" type="submit">Add librarian</button>
     </form>`
   );
@@ -495,4 +507,4 @@ function message({ heading, text, signIn, goto, back }) {
   );
 }
 
-module.exports = { layout, home, shelf, list, search, reading, contribute, edit, desk, message };
+module.exports = { setAlterEgo, layout, home, shelf, list, search, reading, contribute, edit, desk, message };

@@ -216,3 +216,8 @@ summary { cursor: pointer; color: var(--green); text-decoration: underline; padd
   .record { order: 2; flex: none; max-width: none; width: 100%; border-top: 1px solid var(--line); padding-top: 24px; }
   .who .wrap { text-align: left; }
 }
+
+/* Log in with AlterEgo */
+.alterego-button { display: inline-flex; align-items: center; gap: 10px; background: #14213d; color: #fff; text-decoration: none; font-weight: 600; padding: 11px 16px 11px 12px; border-radius: 6px; }
+.alterego-button:hover { background: #24365e; color: #fff; }
+.who .via { opacity: 0.75; font-size: 0.9em; }

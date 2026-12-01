@@ -42,3 +42,17 @@ npm test   # checks the text renderer and the importer
 ## Deploy on SILOS
 
 Node.js silo built from this repo, with `DATABASE_URL={{library-db.url}}` pointing at a Postgres silo named `library-db`.
+
+
+## Log in with AlterEgo
+
+Members can log in with AlterEgo (the Alternet's official identity) as well as with a wallet. It is on when these are set:
+
+| Variable | |
+|---|---|
+| `ALTEREGO_CLIENT_ID` | `alternet-library` |
+| `ALTEREGO_CLIENT_SECRET` | secret; the same value AlterEgo holds in `LIBRARY_CLIENT_SECRET` |
+| `ALTEREGO_INTERNAL_URL` | `http://alterego:3000` (server-to-server on SILOS) |
+| `PUBLIC_URL` | `https://library.silos.alternet.sh` |
+
+Someone who logs in with AlterEgo appears as `member` + the start of the ID AlterEgo gives the Library (`ae:…`), not as a wallet. Their readings, recommendations and comments are kept under that ID. A librarian can be added by wallet or by that ID (shown on their contributions page). `alterego-express.mjs` is the AlterEgo package, copied in.

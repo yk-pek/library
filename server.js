@@ -12,6 +12,24 @@ const COOKIE = '__Host-library';
 const SESSION_DAYS = 30;
 const NONCE_MINUTES = 10;
 const NETWORK_LABEL = process.env.NETWORK_LABEL || 'testnet';
+// Log in with AlterEgo (the Alternet's official identity). Off unless the
+// client ID and secret are set. On SILOS the server talks to AlterEgo
+// directly at ALTEREGO_INTERNAL_URL; browsers use the public address.
+const ALTEREGO = {
+  clientId: process.env.ALTEREGO_CLIENT_ID || '',
+  clientSecret: process.env.ALTEREGO_CLIENT_SECRET || '',
+  issuer: process.env.ALTEREGO_ISSUER || 'https://alterego.silos.alternet.sh',
+  internalUrl: process.env.ALTEREGO_INTERNAL_URL || null,
+  baseUrl: process.env.PUBLIC_URL || 'https://library.silos.alternet.sh',
+};
+const ALTEREGO_ON = Boolean(ALTEREGO.clientId && ALTEREGO.clientSecret);
+views.setAlterEgo(ALTEREGO_ON);
+let alteregoLogin = null; // set at start
+
+// A person in the library is a wallet address (lower case) or, when they log
+// in with AlterEgo, "ae:" + the ID AlterEgo gives this library (case matters).
+const AE_ID = /^ae:[A-Za-z0-9_-]{20,64}$/;
+const normId = (s) => { const v = String(s || '').trim(); return AE_ID.test(v) ? v : v.toLowerCase(); };
 const CHAIN_ID = /^[0-9]{1,12}$/.test(process.env.CHAIN_ID || '') ? process.env.CHAIN_ID : '1';
 // Long enough for a whole book: The Wealth of Nations is about 2.3 million characters.
 const MAX_BODY_CHARS = 2_500_000;
@@ -179,7 +197,11 @@ app.use((req, res, next) => {
 app.get('/healthz', (req, res) => res.json({ ok: true }));
 app.use(express.static(path.join(__dirname, 'public'), { index: false, maxAge: '5m' }));
 
-// Load the signed-in wallet, if any, and whether it is a librarian.
+// /auth/login, /auth/callback, /auth/logout for Log in with AlterEgo, and
+// req.alterego for whoever is logged in that way.
+app.use((req, res, next) => (alteregoLogin ? alteregoLogin(req, res, next) : next()));
+
+// Load the signed-in person (wallet or AlterEgo), and whether they are a librarian.
 app.use(wrap(async (req, res, next) => {
   req.user = null;
   req.isLibrarian = false;
@@ -191,9 +213,15 @@ app.use(wrap(async (req, res, next) => {
       [sha256(token)]
     );
     if (rows[0]) {
-      req.user = { address: rows[0].address };
+      req.user = { address: rows[0].address, via: 'wallet' };
       req.isLibrarian = rows[0].librarian;
     }
+  }
+  if (!req.user && req.alterego) {
+    const id = `ae:${req.alterego.id}`;
+    const { rows } = await pool.query('SELECT 1 FROM librarians WHERE address = $1', [id]);
+    req.user = { address: id, via: 'alterego', standing: req.alterego.standing };
+    req.isLibrarian = Boolean(rows[0]);
   }
   next();
 }));
@@ -281,6 +309,8 @@ app.post('/api/auth/logout', wrap(async (req, res) => {
   const token = readCookie(req, COOKIE);
   if (token) await pool.query('DELETE FROM sessions WHERE token_hash = $1', [sha256(token)]);
   setSessionCookie(res, '', 0);
+  // Also end a Log in with AlterEgo session, if there is one.
+  res.append('Set-Cookie', `${ALTEREGO.baseUrl.startsWith('https:') ? '__Host-' : ''}library_ae=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0${ALTEREGO.baseUrl.startsWith('https:') ? '; Secure' : ''}`);
   res.json({ ok: true });
 }));
 
@@ -376,12 +406,12 @@ app.get('/tag/:tag', wrap(async (req, res) => {
 }));
 
 app.get('/by/:address', wrap(async (req, res) => {
-  const address = String(req.params.address).toLowerCase();
-  if (!/^0x[0-9a-f]{40}$/.test(address)) throw new HttpError(404, 'Not found');
+  const address = normId(req.params.address);
+  if (!/^0x[0-9a-f]{40}$/.test(address) && !AE_ID.test(address)) throw new HttpError(404, 'Not found');
   const l = listing(req);
   const list = await listReadings('r.contributor = $1 AND NOT r.removed', [address], l);
   await page(req, res, 'Contributions', views.list({
-    heading: 'Contributed by', intro: address, base: `/by/${address}`, notice: notice(req), empty: 'This wallet has not contributed a reading yet.', ...list, ...l,
+    heading: 'Contributed by', intro: address, base: `/by/${address}`, notice: notice(req), empty: 'Nothing contributed yet.', ...list, ...l,
   }));
 }));
 
@@ -633,15 +663,15 @@ app.post('/desk/shelves/:slug/remove', wrap(async (req, res) => {
 
 app.post('/desk/librarians', wrap(async (req, res) => {
   requireLibrarian(req);
-  const address = String(req.body.address || '').trim();
-  if (!isAddress(address)) throw new HttpError(400, 'That is not a wallet address');
-  await pool.query('INSERT INTO librarians (address, added_by) VALUES ($1, $2) ON CONFLICT DO NOTHING', [address.toLowerCase(), req.user.address]);
+  const address = normId(req.body.address);
+  if (!isAddress(address) && !AE_ID.test(address)) throw new HttpError(400, 'That is not a wallet address or a library member ID');
+  await pool.query('INSERT INTO librarians (address, added_by) VALUES ($1, $2) ON CONFLICT DO NOTHING', [address, req.user.address]);
   res.redirect(303, '/desk?n=librarian-added');
 }));
 
 app.post('/desk/librarians/remove', wrap(async (req, res) => {
   requireLibrarian(req);
-  const address = String(req.body.address || '').toLowerCase();
+  const address = normId(req.body.address);
   if (address === req.user.address) throw new HttpError(400, 'You cannot remove yourself; ask another librarian');
   await pool.query('DELETE FROM librarians WHERE address = $1', [address]);
   res.redirect(303, '/desk?n=librarian-removed');
@@ -677,7 +707,20 @@ app.use((err, req, res, next) => {
 // ---------- start ----------
 
 init()
-  .then(() => {
+  .then(async () => {
+    if (ALTEREGO_ON) {
+      const { alterego } = await import('./alterego-express.mjs');
+      alteregoLogin = alterego({
+        clientId: ALTEREGO.clientId,
+        clientSecret: ALTEREGO.clientSecret,
+        issuer: ALTEREGO.issuer,
+        internalUrl: ALTEREGO.internalUrl,
+        baseUrl: ALTEREGO.baseUrl,
+        cookieName: 'library_ae',
+        sessionDays: SESSION_DAYS,
+      });
+      console.log(`Log in with AlterEgo on (${ALTEREGO.issuer}${ALTEREGO.internalUrl ? `, via ${ALTEREGO.internalUrl}` : ''})`);
+    }
     // Tidy up old sign-in requests and sessions every hour.
     setInterval(() => {
       pool.query(`DELETE FROM nonces WHERE created_at < now() - interval '1 day'`).catch(() => {});
