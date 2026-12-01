@@ -24,6 +24,9 @@ CREATE TABLE IF NOT EXISTS shelves (
   position INTEGER NOT NULL DEFAULT 0
 );
 
+-- A restricted shelf and everything on it can be opened only by someone logged in with AlterEgo.
+ALTER TABLE shelves ADD COLUMN IF NOT EXISTS restricted BOOLEAN NOT NULL DEFAULT false;
+
 CREATE TABLE IF NOT EXISTS readings (
   id          SERIAL PRIMARY KEY,
   slug        TEXT NOT NULL UNIQUE,
@@ -178,6 +181,15 @@ async function init() {
     }
   }
   await seed();
+  // The Restricted section, added once. Librarians can rename it, or restrict other shelves.
+  const fresh = await pool.query(`INSERT INTO meta (key, value) VALUES ('restricted-section', '1') ON CONFLICT DO NOTHING RETURNING key`);
+  if (fresh.rows[0]) {
+    await pool.query(
+      `INSERT INTO shelves (slug, name, blurb, position, restricted)
+       VALUES ('restricted', 'Restricted', 'For members only. Readings here open only after logging in with AlterEgo.', (SELECT COALESCE(MAX(position), 0) + 1 FROM shelves), true)
+       ON CONFLICT (slug) DO UPDATE SET restricted = true`
+    );
+  }
   await shelveSeeds();
 }
 

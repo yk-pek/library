@@ -56,6 +56,13 @@ a:focus-visible, button:focus-visible, input:focus-visible, select:focus-visible
 .band-0 { background: #2B2B2B; } .band-1 { background: #8A5A00; } .band-2 { background: #22395B; } .band-3 { background: #2B6470; }
 .band-4 { background: #5B3A5E; } .band-5 { background: #8C2F39; } .band-6 { background: #1B4332; } .band-7 { background: #44505A; }
 
+.band-restricted { background: #111111; }
+.label.restricted { border-style: dashed; border-color: #111111; }
+.lock { vertical-align: -1px; }
+.restricted-tag { display: inline-flex; align-items: center; gap: 5px; background: #111111; color: #FFFFFF; font-size: 12px; font-weight: 700; padding: 2px 8px 2px 6px; border-radius: 2px; white-space: nowrap; }
+.gate { max-width: 560px; background: var(--paper); border: 1px dashed #111111; border-radius: 2px; padding: 20px 22px; margin-top: 8px; }
+.gate p:last-child { margin-bottom: 0; }
+
 .who { padding: 10px 24px 0; font-size: 14px; color: var(--muted); }
 .who .wrap { text-align: right; }
 

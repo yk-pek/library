@@ -143,8 +143,14 @@ function cleanUrl(value) {
   return url.href;
 }
 
+// The Restricted section: shelves marked restricted, and every reading on them, are for
+// people logged in with AlterEgo. A wallet sign-in alone does not open them, whoever it is.
+// Every query that reads readings for a visitor carries seen(req).
+const isMember = (req) => Boolean(req.alterego);
+const seen = (req) => (isMember(req) ? 'TRUE' : 'NOT s.restricted');
+
 // Everything a list of readings needs; never the full text.
-const LIST_FIELDS = `r.id, r.slug, r.title, r.author, r.year, r.shelf_slug, s.name AS shelf_name, r.note, r.tags, r.words,
+const LIST_FIELDS = `r.id, r.slug, r.title, r.author, r.year, r.shelf_slug, s.name AS shelf_name, s.restricted, r.note, r.tags, r.words,
   r.contributor, r.removed, r.removed_by, r.removed_at, r.created_at,
   (SELECT COUNT(*)::int FROM recommendations x WHERE x.reading_id = r.id) AS recs,
   (SELECT COUNT(*)::int FROM comments c WHERE c.reading_id = r.id AND NOT c.removed) AS comment_count,
@@ -160,9 +166,9 @@ function listing(req) {
 }
 
 // Fetches one page plus one extra row, to know whether there is a next page.
-async function listReadings(where, params, { order, offset }) {
+async function listReadings(req, where, params, { order, offset }) {
   const { rows } = await pool.query(
-    `SELECT ${LIST_FIELDS} ${LIST_FROM} WHERE ${where} ORDER BY ${order} LIMIT ${PER_PAGE + 1} OFFSET ${offset}`,
+    `SELECT ${LIST_FIELDS} ${LIST_FROM} WHERE (${where}) AND ${seen(req)} ORDER BY ${order} LIMIT ${PER_PAGE + 1} OFFSET ${offset}`,
     params
   );
   return { readings: rows.slice(0, PER_PAGE), more: rows.length > PER_PAGE };
@@ -227,9 +233,9 @@ app.use(wrap(async (req, res, next) => {
 }));
 
 async function page(req, res, title, body, extra = {}) {
-  const { rows: shelves } = await pool.query('SELECT slug, name FROM shelves ORDER BY position, name');
+  const { rows: shelves } = await pool.query('SELECT slug, name, restricted FROM shelves ORDER BY position, name');
   // Pages that show a signed-in wallet must not be cached.
-  if (req.user) res.setHeader('Cache-Control', 'no-store');
+  if (req.user || req.alterego) res.setHeader('Cache-Control', 'no-store');
   res.status(extra.status || 200).type('html').send(
     views.layout({
       title: title ? `${title} | Alternet Library` : 'Alternet Library',
@@ -372,10 +378,11 @@ app.use('/api', (req, res, next) => next(new HttpError(404, 'Not found')));
 
 app.get('/', wrap(async (req, res) => {
   const [{ rows: top }, { rows: fresh }, { rows: shelves }, { rows: count }] = await Promise.all([
-    pool.query(`SELECT * FROM (SELECT ${LIST_FIELDS} ${LIST_FROM} WHERE NOT r.removed) t WHERE t.recs > 0 ORDER BY t.recs DESC, t.id DESC LIMIT 5`),
-    pool.query(`SELECT ${LIST_FIELDS} ${LIST_FROM} WHERE NOT r.removed ORDER BY r.id DESC LIMIT 8`),
+    pool.query(`SELECT * FROM (SELECT ${LIST_FIELDS} ${LIST_FROM} WHERE NOT r.removed AND ${seen(req)}) t WHERE t.recs > 0 ORDER BY t.recs DESC, t.id DESC LIMIT 5`),
+    pool.query(`SELECT ${LIST_FIELDS} ${LIST_FROM} WHERE NOT r.removed AND ${seen(req)} ORDER BY r.id DESC LIMIT 8`),
     pool.query(
-      `SELECT s.slug, s.name, s.blurb, (SELECT COUNT(*)::int FROM readings r WHERE r.shelf_slug = s.slug AND NOT r.removed) AS count
+      `SELECT s.slug, s.name, s.blurb, s.restricted,
+         CASE WHEN ${seen(req)} THEN (SELECT COUNT(*)::int FROM readings r WHERE r.shelf_slug = s.slug AND NOT r.removed) END AS count
        FROM shelves s ORDER BY s.position, s.name`
     ),
     pool.query(`UPDATE meta SET value = (value::bigint + 1)::text WHERE key = 'visitors' RETURNING value`),
@@ -384,16 +391,19 @@ app.get('/', wrap(async (req, res) => {
 }));
 
 app.get('/shelf/:slug', wrap(async (req, res) => {
-  const { rows: shelves } = await pool.query('SELECT slug, name, blurb FROM shelves WHERE slug = $1', [req.params.slug]);
+  const { rows: shelves } = await pool.query('SELECT slug, name, blurb, restricted FROM shelves WHERE slug = $1', [req.params.slug]);
   if (!shelves[0]) throw new HttpError(404, 'There is no such shelf');
+  if (shelves[0].restricted && !isMember(req)) {
+    return page(req, res, shelves[0].name, views.gate({ shelf: shelves[0], user: req.user, goto: `/shelf/${shelves[0].slug}` }), { shelf: shelves[0].slug, status: 403 });
+  }
   const l = listing(req);
-  const list = await listReadings('r.shelf_slug = $1 AND NOT r.removed', [shelves[0].slug], l);
+  const list = await listReadings(req, 'r.shelf_slug = $1 AND NOT r.removed', [shelves[0].slug], l);
   await page(req, res, shelves[0].name, views.shelf({ shelf: shelves[0], ...list, ...l }), { shelf: shelves[0].slug });
 }));
 
 app.get('/all', wrap(async (req, res) => {
   const l = listing(req);
-  const list = await listReadings('NOT r.removed', [], l);
+  const list = await listReadings(req, 'NOT r.removed', [], l);
   await page(req, res, 'All readings', views.list({ heading: 'All readings', base: '/all', ...list, ...l }));
 }));
 
@@ -401,7 +411,7 @@ app.get('/tag/:tag', wrap(async (req, res) => {
   const tag = slugify(req.params.tag, '');
   if (!tag) throw new HttpError(404, 'There is no such tag');
   const l = listing(req);
-  const list = await listReadings('r.tags @> ARRAY[$1]::text[] AND NOT r.removed', [tag], l);
+  const list = await listReadings(req, 'r.tags @> ARRAY[$1]::text[] AND NOT r.removed', [tag], l);
   await page(req, res, `Tagged ${tag}`, views.list({ heading: `Tagged #${tag}`, base: `/tag/${tag}`, empty: 'Nothing carries this tag yet.', ...list, ...l }));
 }));
 
@@ -409,7 +419,7 @@ app.get('/by/:address', wrap(async (req, res) => {
   const address = normId(req.params.address);
   if (!/^0x[0-9a-f]{40}$/.test(address) && !AE_ID.test(address)) throw new HttpError(404, 'Not found');
   const l = listing(req);
-  const list = await listReadings('r.contributor = $1 AND NOT r.removed', [address], l);
+  const list = await listReadings(req, 'r.contributor = $1 AND NOT r.removed', [address], l);
   await page(req, res, 'Contributions', views.list({
     heading: 'Contributed by', intro: address, base: `/by/${address}`, notice: notice(req), empty: 'Nothing contributed yet.', ...list, ...l,
   }));
@@ -422,7 +432,7 @@ app.get('/search', wrap(async (req, res) => {
   if (q) {
     rateLimit(`search:${req.ip}`, 60, 60_000);
     const like = `%${q.replace(/[\\%_]/g, '\\$&')}%`;
-    list = await listReadings(
+    list = await listReadings(req,
       'NOT r.removed AND (r.title ILIKE $1 OR r.author ILIKE $1 OR r.note ILIKE $1 OR r.body ILIKE $1 OR $2 = ANY(r.tags))',
       [like, slugify(q, '')], l
     );
@@ -430,8 +440,13 @@ app.get('/search', wrap(async (req, res) => {
   await page(req, res, 'Search', views.search({ q, ...list, ...l }));
 }));
 
-async function loadReading(slug) {
-  const { rows } = await pool.query(`SELECT ${LIST_FIELDS}, r.source_url, r.body, r.updated_at ${LIST_FROM} WHERE r.slug = $1`, [slug]);
+// One reading, for this visitor. Someone who may not open it gets the same answer as for a
+// reading that does not exist, so a restricted title is never confirmed to outsiders; the
+// page they see offers the AlterEgo log-in in case that is what stands in the way.
+async function loadReading(req, slug) {
+  const { rows } = await pool.query(`SELECT ${LIST_FIELDS}, r.source_url, r.body, r.updated_at ${LIST_FROM} WHERE r.slug = $1 AND ${seen(req)}`, [slug]);
+  // A removed reading is still there for librarians, so they can put it back.
+  if (!rows[0] || (rows[0].removed && !req.isLibrarian)) throw new HttpError(404, 'There is no such reading on the shelves');
   return rows[0];
 }
 
@@ -439,22 +454,21 @@ async function loadReading(slug) {
 // served as a PDF and nothing else, with its own locked-down policy.
 app.get('/reading/:slug/scan.pdf', wrap(async (req, res) => {
   const { rows } = await pool.query(
-    'SELECT f.data, r.removed FROM files f JOIN readings r ON r.id = f.reading_id WHERE r.slug = $1', [req.params.slug]
+    `SELECT f.data, r.removed FROM files f JOIN readings r ON r.id = f.reading_id JOIN shelves s ON s.slug = r.shelf_slug
+     WHERE r.slug = $1 AND ${seen(req)}`, [req.params.slug]
   );
   if (!rows[0] || (rows[0].removed && !req.isLibrarian)) throw new HttpError(404, 'There is no such file');
   res.setHeader('Content-Security-Policy', "default-src 'none'; frame-ancestors 'none'");
   res.setHeader('Content-Type', 'application/pdf');
   res.setHeader('Content-Disposition', `inline; filename="${req.params.slug.replace(/[^a-z0-9-]/g, '')}.pdf"`);
-  res.setHeader('Cache-Control', 'private, max-age=3600');
+  res.setHeader('Cache-Control', 'private, no-store');
   res.send(rows[0].data);
 }));
 
 const canEdit = (req, reading) => Boolean(req.user && (req.isLibrarian || req.user.address === reading.contributor));
 
 app.get('/reading/:slug', wrap(async (req, res) => {
-  const reading = await loadReading(req.params.slug);
-  // A removed reading is still there for librarians, so they can put it back.
-  if (!reading || (reading.removed && !req.isLibrarian)) throw new HttpError(404, 'There is no such reading on the shelves');
+  const reading = await loadReading(req, req.params.slug);
   const [{ rows: comments }, { rows: mine }] = await Promise.all([
     pool.query('SELECT id, address, body, created_at FROM comments WHERE reading_id = $1 AND NOT removed ORDER BY id', [reading.id]),
     req.user
@@ -469,16 +483,18 @@ app.get('/reading/:slug', wrap(async (req, res) => {
 
 // ---------- contributing ----------
 
-async function shelfList() {
-  const { rows } = await pool.query('SELECT slug, name FROM shelves ORDER BY position, name');
+// The shelves this visitor may put a reading on.
+async function shelfList(req) {
+  const { rows } = await pool.query(`SELECT s.slug, s.name, s.restricted FROM shelves s WHERE ${seen(req)} ORDER BY s.position, s.name`);
   return rows;
 }
 
 app.get('/contribute', wrap(async (req, res) => {
-  await page(req, res, 'Contribute a reading', views.contribute({ user: req.user, shelves: await shelfList(), maxChars: MAX_BODY_CHARS }));
+  await page(req, res, 'Contribute a reading', views.contribute({ user: req.user, shelves: await shelfList(req), maxChars: MAX_BODY_CHARS }));
 }));
 
-async function readingForm(body, { hasFile = false } = {}) {
+async function readingForm(req, { hasFile = false } = {}) {
+  const body = req.body;
   const fields = {
     title: cleanText(body.title, 'The title', 200),
     author: cleanText(body.author, 'The author', 200),
@@ -490,8 +506,9 @@ async function readingForm(body, { hasFile = false } = {}) {
     tags: cleanTags(body.tags),
     shelf_slug: typeof body.shelf === 'string' ? body.shelf : '',
   };
-  const { rows } = await pool.query('SELECT 1 FROM shelves WHERE slug = $1', [fields.shelf_slug]);
+  const { rows } = await pool.query('SELECT restricted FROM shelves WHERE slug = $1', [fields.shelf_slug]);
   if (!rows[0]) throw new HttpError(400, 'Choose a shelf for the reading');
+  if (rows[0].restricted && !isMember(req)) throw new HttpError(403, 'Log in with AlterEgo to put a reading in the Restricted section');
   fields.words = countWords(fields.body);
   return fields;
 }
@@ -507,7 +524,7 @@ app.post('/contribute', wrap(async (req, res) => {
     if (!rows[0]) throw new HttpError(400, 'The uploaded PDF is no longer waiting. Upload it again.');
     fileId = rows[0].id;
   }
-  const f = await readingForm(req.body, { hasFile: Boolean(fileId) });
+  const f = await readingForm(req, { hasFile: Boolean(fileId) });
   const base = slugify(f.title);
   for (let attempt = 0; ; attempt++) {
     const slug = attempt === 0 ? base : `${base}-${attempt < 4 ? attempt + 1 : crypto.randomBytes(3).toString('hex')}`;
@@ -526,21 +543,20 @@ app.post('/contribute', wrap(async (req, res) => {
 
 async function editable(req) {
   requireUser(req);
-  const reading = await loadReading(req.params.slug);
-  if (!reading || (reading.removed && !req.isLibrarian)) throw new HttpError(404, 'There is no such reading on the shelves');
+  const reading = await loadReading(req, req.params.slug);
   if (!canEdit(req, reading)) throw new HttpError(403, 'Only the contributor or a librarian can change this reading');
   return reading;
 }
 
 app.get('/reading/:slug/edit', wrap(async (req, res) => {
   const reading = await editable(req);
-  await page(req, res, `Edit ${reading.title}`, views.edit({ reading, shelves: await shelfList(), maxChars: MAX_BODY_CHARS }));
+  await page(req, res, `Edit ${reading.title}`, views.edit({ reading, shelves: await shelfList(req), maxChars: MAX_BODY_CHARS }));
 }));
 
 app.post('/reading/:slug/edit', wrap(async (req, res) => {
   const reading = await editable(req);
   rateLimit(`edit:${req.user.address}`, 30, 3600_000);
-  const f = await readingForm(req.body, { hasFile: reading.file_pages !== null });
+  const f = await readingForm(req, { hasFile: reading.file_pages !== null });
   await pool.query(
     `UPDATE readings SET title = $1, author = $2, year = $3, source_url = $4, shelf_slug = $5, note = $6, body = $7, tags = $8, words = $9, updated_at = now()
      WHERE id = $10`,
@@ -559,7 +575,7 @@ app.post('/reading/:slug/remove', wrap(async (req, res) => {
 app.post('/reading/:slug/recommend', wrap(async (req, res) => {
   const user = requireUser(req);
   rateLimit(`rec:${user.address}`, 120, 3600_000);
-  const { rows } = await pool.query('SELECT id, slug FROM readings WHERE slug = $1 AND NOT removed', [req.params.slug]);
+  const { rows } = await pool.query(`SELECT r.id, r.slug FROM readings r JOIN shelves s ON s.slug = r.shelf_slug WHERE r.slug = $1 AND NOT r.removed AND ${seen(req)}`, [req.params.slug]);
   if (!rows[0]) throw new HttpError(404, 'There is no such reading on the shelves');
   let n = 'recommended';
   if (req.body.undo === 'yes') {
@@ -575,7 +591,7 @@ app.post('/reading/:slug/comment', wrap(async (req, res) => {
   const user = requireUser(req);
   rateLimit(`comment:${user.address}`, 20, 600_000);
   const body = cleanText(req.body.body, 'Your comment', 3000);
-  const { rows } = await pool.query('SELECT id, slug FROM readings WHERE slug = $1 AND NOT removed', [req.params.slug]);
+  const { rows } = await pool.query(`SELECT r.id, r.slug FROM readings r JOIN shelves s ON s.slug = r.shelf_slug WHERE r.slug = $1 AND NOT r.removed AND ${seen(req)}`, [req.params.slug]);
   if (!rows[0]) throw new HttpError(404, 'There is no such reading on the shelves');
   await pool.query('INSERT INTO comments (reading_id, address, body) VALUES ($1, $2, $3)', [rows[0].id, user.address, body]);
   res.redirect(303, `/reading/${rows[0].slug}?n=commented#comments`);
@@ -586,8 +602,8 @@ app.post('/comment/:id/remove', wrap(async (req, res) => {
   const user = requireUser(req);
   const id = intParam(req.params.id);
   const { rows } = await pool.query(
-    `UPDATE comments c SET removed = true, removed_by = $1 FROM readings r
-     WHERE c.id = $2 AND r.id = c.reading_id AND NOT c.removed AND (c.address = $1 OR $3::boolean) RETURNING r.slug`,
+    `UPDATE comments c SET removed = true, removed_by = $1 FROM readings r JOIN shelves s ON s.slug = r.shelf_slug
+     WHERE c.id = $2 AND r.id = c.reading_id AND NOT c.removed AND (c.address = $1 OR $3::boolean) AND ${seen(req)} RETURNING r.slug`,
     [user.address, id, req.isLibrarian]
   );
   if (!rows[0]) throw new HttpError(404, 'There is no such comment');
@@ -599,9 +615,9 @@ app.post('/comment/:id/remove', wrap(async (req, res) => {
 app.get('/desk', wrap(async (req, res) => {
   requireLibrarian(req);
   const [{ rows: removed }, { rows: shelves }, { rows: librarians }, { rows: totals }] = await Promise.all([
-    pool.query(`SELECT ${LIST_FIELDS} ${LIST_FROM} WHERE r.removed ORDER BY r.removed_at DESC NULLS LAST LIMIT 200`),
+    pool.query(`SELECT ${LIST_FIELDS} ${LIST_FROM} WHERE r.removed AND ${seen(req)} ORDER BY r.removed_at DESC NULLS LAST LIMIT 200`),
     pool.query(
-      `SELECT s.slug, s.name, s.blurb, s.position, (SELECT COUNT(*)::int FROM readings r WHERE r.shelf_slug = s.slug) AS count
+      `SELECT s.slug, s.name, s.blurb, s.position, s.restricted, (SELECT COUNT(*)::int FROM readings r WHERE r.shelf_slug = s.slug) AS count
        FROM shelves s ORDER BY s.position, s.name`
     ),
     pool.query('SELECT address, added_by, created_at FROM librarians ORDER BY created_at'),
@@ -612,19 +628,19 @@ app.get('/desk', wrap(async (req, res) => {
               (SELECT COUNT(*)::int FROM comments WHERE NOT removed) AS comments`
     ),
   ]);
-  await page(req, res, "Librarians' desk", views.desk({ removed, shelves, librarians, totals: totals[0], me: req.user.address, notice: notice(req) }));
+  await page(req, res, "Librarians' desk", views.desk({ removed, shelves, librarians, totals: totals[0], me: req.user.address, member: isMember(req), notice: notice(req) }));
 }));
 
 app.post('/desk/reading/:id/restore', wrap(async (req, res) => {
   requireLibrarian(req);
-  await pool.query('UPDATE readings SET removed = false, removed_by = NULL, removed_at = NULL WHERE id = $1', [intParam(req.params.id)]);
+  await pool.query(`UPDATE readings r SET removed = false, removed_by = NULL, removed_at = NULL FROM shelves s WHERE r.id = $1 AND s.slug = r.shelf_slug AND ${seen(req)}`, [intParam(req.params.id)]);
   res.redirect(303, '/desk?n=restored');
 }));
 
 // Only a reading that is already off the shelf can be deleted for good.
 app.post('/desk/reading/:id/delete', wrap(async (req, res) => {
   requireLibrarian(req);
-  await pool.query('DELETE FROM readings WHERE id = $1 AND removed', [intParam(req.params.id)]);
+  await pool.query(`DELETE FROM readings r USING shelves s WHERE r.id = $1 AND r.removed AND s.slug = r.shelf_slug AND ${seen(req)}`, [intParam(req.params.id)]);
   res.redirect(303, '/desk?n=deleted');
 }));
 
@@ -635,9 +651,9 @@ app.post('/desk/shelves', wrap(async (req, res) => {
   const slug = slugify(name, '');
   if (!slug) throw new HttpError(400, 'The shelf name needs some letters or numbers');
   const { rows } = await pool.query(
-    `INSERT INTO shelves (slug, name, blurb, position) VALUES ($1, $2, $3, (SELECT COALESCE(MAX(position), 0) + 1 FROM shelves))
+    `INSERT INTO shelves (slug, name, blurb, position, restricted) VALUES ($1, $2, $3, (SELECT COALESCE(MAX(position), 0) + 1 FROM shelves), $4)
      ON CONFLICT DO NOTHING RETURNING slug`,
-    [slug, name, blurb]
+    [slug, name, blurb, req.body.restricted === 'yes']
   );
   if (!rows[0]) throw new HttpError(400, 'There is already a shelf with that name');
   res.redirect(303, '/desk?n=shelf-added');
@@ -648,7 +664,13 @@ app.post('/desk/shelves/:slug', wrap(async (req, res) => {
   const name = cleanText(req.body.name, 'The shelf name', 40);
   const blurb = cleanText(req.body.blurb, 'The description', 200, { required: false });
   const position = /^[0-9]{1,4}$/.test(String(req.body.position)) ? Number(req.body.position) : 0;
-  await pool.query('UPDATE shelves SET name = $1, blurb = $2, position = $3 WHERE slug = $4', [name, blurb, position, req.params.slug]);
+  // Closing a shelf is open to any librarian. Opening one makes its readings public, so only
+  // a librarian who can read them (logged in with AlterEgo) may do that.
+  const restricted = req.body.restricted === 'yes';
+  const { rows } = await pool.query('SELECT restricted FROM shelves WHERE slug = $1', [req.params.slug]);
+  if (!rows[0]) throw new HttpError(404, 'There is no such shelf');
+  if (rows[0].restricted && !restricted && !isMember(req)) throw new HttpError(403, 'Log in with AlterEgo to open a restricted shelf to everyone');
+  await pool.query('UPDATE shelves SET name = $1, blurb = $2, position = $3, restricted = $4 WHERE slug = $5', [name, blurb, position, restricted, req.params.slug]);
   res.redirect(303, '/desk?n=shelf-saved');
 }));
 
@@ -691,6 +713,8 @@ app.use((err, req, res, next) => {
   if (req.path.startsWith('/api/')) return res.status(status).json({ error: text });
   const heading = status === 404 ? 'Page not found' : status === 401 ? 'Sign in first' : 'Something went wrong';
   const signIn = status === 401;
+  // A missing reading may only be out of this visitor's reach: offer the AlterEgo log-in.
+  const mayBeRestricted = status === 404 && alteregoLogin && !isMember(req) && req.method === 'GET' && /^\/reading\/[^/]+$/.test(req.path);
   const posted = req.method === 'POST';
   // After signing in from a failed form post, go back to the page the form was on.
   let goto = '';
@@ -701,7 +725,7 @@ app.use((err, req, res, next) => {
       if (from.host === requestHost(req)) goto = from.pathname;
     } catch {}
   }
-  page(req, res, heading, views.message({ heading, text, signIn, goto, back: posted && status !== 404 && !signIn }), { status }).catch(() => res.status(status).type('text').send(text));
+  page(req, res, heading, views.message({ heading, text, signIn, goto, back: posted && status !== 404 && !signIn, restrictedHint: mayBeRestricted ? req.path : '' }), { status }).catch(() => res.status(status).type('text').send(text));
 });
 
 // ---------- start ----------

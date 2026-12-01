@@ -71,8 +71,16 @@ function shelfCode(name) {
   return (letters.slice(0, 3) || 'LIB').toUpperCase();
 }
 
+// A small padlock, drawn here so it takes the colour of the text around it.
+const LOCK = '<svg class="lock" viewBox="0 0 16 16" width="13" height="13" aria-hidden="true"><path d="M5 7V5a3 3 0 0 1 6 0v2" fill="none" stroke="currentColor" stroke-width="1.6"/><rect x="3" y="7" width="10" height="7" rx="1" fill="currentColor"/></svg>';
+const restrictedTag = `<span class="restricted-tag">${LOCK} Restricted</span>`;
+
+function alteregoButton(goto) {
+  return `<a class="alterego-button" href="/auth/login${goto ? `?returnTo=${esc(encodeURIComponent(goto))}` : ''}"><img src="/alterego.svg" alt="" width="22" height="22"> Log in with AlterEgo</a>`;
+}
+
 function label(s, current) {
-  return `<a class="label" href="/shelf/${esc(s.slug)}"${current ? ' aria-current="page"' : ''}><span class="label-code band-${band(s.slug)}">${esc(shelfCode(s.name))}</span><span class="label-name">${esc(s.name)}</span></a>`;
+  return `<a class="label${s.restricted ? ' restricted' : ''}" href="/shelf/${esc(s.slug)}"${current ? ' aria-current="page"' : ''}><span class="label-code ${s.restricted ? 'band-restricted' : `band-${band(s.slug)}`}">${esc(shelfCode(s.name))}</span><span class="label-name">${s.restricted ? `${LOCK} ` : ''}${esc(s.name)}</span></a>`;
 }
 
 // ---------- page furniture ----------
@@ -147,6 +155,7 @@ function entry(r, { shelf = true } = {}) {
     r.comment_count ? plural(r.comment_count, 'comment') : '',
     r.file_pages !== null && r.file_pages !== undefined ? `Scanned PDF, ${plural(r.file_pages, 'page')}` : readingTime(r.words) ? `${readingTime(r.words)} read` : '',
     shelf ? `<a href="/shelf/${esc(r.shelf_slug)}">${esc(r.shelf_name)}</a>` : '',
+    r.restricted ? restrictedTag : '',
     `Shelved ${day(r.created_at)} by ${who(r.contributor)}`,
   ];
   return `<li>
@@ -186,10 +195,23 @@ function home({ top, fresh, shelves, user }) {
   const list = box(
     'The shelves',
     `<ul class="shelves">${shelves
-      .map((s) => `<li>${label(s)}<p>${esc(s.blurb)}<br><span class="meta">${plural(s.count, 'reading')}</span></p></li>`)
+      .map((s) => `<li>${label(s)}<p>${esc(s.blurb)}<br><span class="meta">${s.count === null ? 'Log in with AlterEgo to see inside' : plural(s.count, 'reading')}</span></p></li>`)
       .join('')}</ul>`
   );
   return [welcome, best, latest, list].filter(Boolean).join('\n  ');
+}
+
+// What someone sees at a restricted shelf without an AlterEgo log-in: that it exists, never what is on it.
+function gate({ shelf: s, user, goto }) {
+  return box(
+    s.name,
+    `<p class="lede">${esc(s.blurb)}</p>
+    <div class="gate">
+      <p>${restrictedTag}</p>
+      <p>This section is open only to members who have logged in with AlterEgo.${user ? ' A wallet sign-in alone does not open it.' : ''}</p>
+      ${alteregoOn ? `<p>${alteregoButton(goto)}</p>` : '<p class="hint">Log in with AlterEgo is not switched on for this library yet.</p>'}
+    </div>`
+  );
 }
 
 function shelf({ shelf: s, readings, more, sort, pageNo }) {
@@ -197,6 +219,7 @@ function shelf({ shelf: s, readings, more, sort, pageNo }) {
   return box(
     s.name,
     `<p class="lede">${esc(s.blurb)}</p>
+    ${s.restricted ? `<p class="meta">${restrictedTag} Only members logged in with AlterEgo can see this shelf and what is on it.</p>` : ''}
     ${readings.length
       ? `${sorter(base, sort)}${entries(readings, { shelf: false })}${pager(base, { sort, pageNo, more })}`
       : `<p>Nothing on this shelf yet. <a href="/contribute">Contribute a reading</a>.</p>`}`
@@ -269,7 +292,7 @@ function reading({ reading: r, comments, user, isLibrarian, recommended, canEdit
   const facts = [
     ['Author', esc(r.author)],
     r.year ? ['Year', esc(r.year)] : null,
-    ['Shelf', `<a href="/shelf/${esc(r.shelf_slug)}">${esc(r.shelf_name)}</a>`],
+    ['Shelf', `<a href="/shelf/${esc(r.shelf_slug)}">${esc(r.shelf_name)}</a>${r.restricted ? ` ${restrictedTag}` : ''}`],
     hasFile ? ['Format', `Scanned PDF, ${plural(r.file_pages, 'page')}`] : null,
     r.words || !hasFile ? ['Length', `${r.words.toLocaleString('en')} words${readingTime(r.words) ? `, ${readingTime(r.words)}` : ''}`] : null,
     r.source_url ? ['Source', `<a href="${esc(r.source_url)}" rel="noopener nofollow ugc">${esc(teaser(r.source_url.replace(/^https?:\/\//, ''), 48))}</a>`] : null,
@@ -371,7 +394,7 @@ function readingFields({ r = {}, shelves, maxChars, hasFile = false }) {
     <label for="shelf">Shelf</label>
     <select id="shelf" name="shelf" required>
       ${r.shelf_slug ? '' : '<option value="">Choose a shelf…</option>'}
-      ${shelves.map((s) => `<option value="${esc(s.slug)}"${s.slug === r.shelf_slug ? ' selected' : ''}>${esc(s.name)}</option>`).join('')}
+      ${shelves.map((s) => `<option value="${esc(s.slug)}"${s.slug === r.shelf_slug ? ' selected' : ''}>${esc(s.name)}${s.restricted ? ' (restricted: AlterEgo members only)' : ''}</option>`).join('')}
     </select>
     <label for="tags">Tags <span class="hint">(optional, up to 5, separated by commas)</span></label>
     <input id="tags" name="tags" maxlength="150" value="${value((r.tags || []).join(', '))}">
@@ -426,7 +449,7 @@ function edit({ reading: r, shelves, maxChars }) {
 
 // ---------- librarians' desk ----------
 
-function desk({ removed, shelves, librarians, totals, me, notice: n }) {
+function desk({ removed, shelves, librarians, totals, me, member, notice: n }) {
   const counts = box(
     "Librarians' desk",
     `<p class="lede">The library holds ${plural(totals.readings, 'reading')} from ${plural(totals.contributors, 'contributor')}, with ${plural(totals.recs, 'recommendation')} and ${plural(totals.comments, 'comment')}.</p>
@@ -459,6 +482,7 @@ function desk({ removed, shelves, librarians, totals, me, notice: n }) {
       <td><input form="shelf-${esc(s.slug)}" name="blurb" maxlength="200" value="${esc(s.blurb)}" aria-label="Description"></td>
       <td><input form="shelf-${esc(s.slug)}" class="narrow" name="position" inputmode="numeric" maxlength="4" value="${s.position}" aria-label="Order"></td>
       <td>${s.count}</td>
+      <td><label class="check"><input form="shelf-${esc(s.slug)}" type="checkbox" name="restricted" value="yes"${s.restricted ? ' checked' : ''}> <span>Restricted</span></label></td>
       <td><div class="actions">
         <form id="shelf-${esc(s.slug)}" method="post" action="/desk/shelves/${esc(s.slug)}"><button class="btn" type="submit">Save</button></form>
         ${s.count === 0 ? `<form method="post" action="/desk/shelves/${esc(s.slug)}/remove"><button class="btn" type="submit">Remove</button></form>` : ''}
@@ -468,13 +492,15 @@ function desk({ removed, shelves, librarians, totals, me, notice: n }) {
   const shelfBox = box(
     'Shelves',
     `<div class="scroll"><table class="grid">
-      <tr><th>Name</th><th>Description</th><th>Order</th><th>Readings</th><th></th></tr>
+      <tr><th>Name</th><th>Description</th><th>Order</th><th>Readings</th><th>Access</th><th></th></tr>
       ${shelfRows}
     </table></div>
+    <p class="hint">A restricted shelf, and every reading on it, can be opened only by someone logged in with AlterEgo.${member ? '' : ' You are not logged in with AlterEgo, so restricted readings are hidden from you here too, and you cannot open a restricted shelf to everyone.'}</p>
     <form class="form" method="post" action="/desk/shelves">
       <label for="new-shelf">New shelf</label>
       <input id="new-shelf" name="name" maxlength="40" required placeholder="Name">
       <input name="blurb" maxlength="200" placeholder="One line about what belongs on it" aria-label="Description">
+      <label class="check"><input type="checkbox" name="restricted" value="yes"> <span>Restricted: AlterEgo members only</span></label>
       <button class="btn" type="submit">Add shelf</button>
     </form>`
   );
@@ -498,13 +524,14 @@ function desk({ removed, shelves, librarians, totals, me, notice: n }) {
   return [note(n), counts, off, shelfBox, people].filter(Boolean).join('\n  ');
 }
 
-function message({ heading, text, signIn, goto, back }) {
+function message({ heading, text, signIn, goto, back, restrictedHint }) {
   return box(
     heading,
     `${signIn ? signInBox(text, goto) : `<p class="lede">${esc(text)}</p>`}
+    ${restrictedHint ? `<div class="gate"><p>If you were given this address by a member, the reading may be in the Restricted section. Log in with AlterEgo to check.</p><p>${alteregoButton(restrictedHint)}</p></div>` : ''}
     ${back ? '<p class="hint">Use your browser\'s back button to return to what you were writing; it should still be there.</p>' : ''}
     <p><br><a href="/">Back to the library</a></p>`
   );
 }
 
-module.exports = { setAlterEgo, layout, home, shelf, list, search, reading, contribute, edit, desk, message };
+module.exports = { setAlterEgo, layout, home, shelf, gate, list, search, reading, contribute, edit, desk, message };
